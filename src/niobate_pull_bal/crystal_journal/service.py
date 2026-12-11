@@ -1,17 +1,19 @@
-"""SQLite WAL journal supporting idempotent commits, optimistic concurrency, and shard retraction."""
+"""SQLite WAL journal supporting idempotent commits, optimistic concurrency, and replayable shard retraction."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from niobate_pull_bal.crystal_journal.contracts import (
-    CheckpointRecord, CommitOutcome, DuplicateShardError, OptimisticLockConflictError,
-    RecipeRuleRecord, RetractOutcome, ShardContributionRecord, ShardNotFoundError,
+    CheckpointRecord, CommitOutcome, DuplicateShardError, GenerationBaselineRecord,
+    OptimisticLockConflictError, RecipeRuleRecord, RetractOutcome, ShardContributionRecord,
+    ShardNotFoundError, StaleOperationError,
 )
 from niobate_pull_bal.pull_update.contracts import FEATURE_DIM, PullModelDelta, PullModelState, RidgeHyperparams
 
@@ -19,8 +21,19 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS recipe_rules (recipe_version TEXT PRIMARY KEY, l2_lambda REAL NOT NULL, learning_rate REAL NOT NULL, max_grad_norm REAL NOT NULL, is_active INTEGER NOT NULL, created_at_ms INTEGER NOT NULL);",
     "CREATE TABLE IF NOT EXISTS checkpoint_state (id INTEGER PRIMARY KEY CHECK (id = 1), occ_version INTEGER NOT NULL, recipe_version TEXT NOT NULL, state_json TEXT NOT NULL, last_digest TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);",
     "CREATE TABLE IF NOT EXISTS batch_commits (commit_key TEXT PRIMARY KEY, shard_id TEXT NOT NULL, recipe_version TEXT NOT NULL, occ_version_after INTEGER NOT NULL, reduction_digest TEXT NOT NULL, frame_count INTEGER NOT NULL, response_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
-    "CREATE TABLE IF NOT EXISTS shard_contributions (shard_id TEXT PRIMARY KEY, commit_key TEXT NOT NULL, recipe_version TEXT NOT NULL, delta_json TEXT NOT NULL, frame_count INTEGER NOT NULL, status TEXT NOT NULL, retracted_reason TEXT, created_at_ms INTEGER NOT NULL, retracted_at_ms INTEGER);",
+    "CREATE TABLE IF NOT EXISTS shard_contributions (shard_id TEXT PRIMARY KEY, commit_key TEXT NOT NULL, recipe_version TEXT NOT NULL, delta_json TEXT NOT NULL, frame_count INTEGER NOT NULL, status TEXT NOT NULL, retracted_reason TEXT, created_at_ms INTEGER NOT NULL, retracted_at_ms INTEGER, frames_json TEXT, chunk_size INTEGER NOT NULL DEFAULT 16, window_start_ms INTEGER, window_end_ms INTEGER);",
+    "CREATE TABLE IF NOT EXISTS generation_baselines (recipe_version TEXT PRIMARY KEY, rollover_count INTEGER NOT NULL, baseline_state_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
 )
+
+# Columns added after the initial on-disk schema; applied idempotently for pre-existing databases.
+_MIGRATION_COLUMNS = {
+    "shard_contributions": (
+        ("frames_json", "TEXT"),
+        ("chunk_size", "INTEGER NOT NULL DEFAULT 16"),
+        ("window_start_ms", "INTEGER"),
+        ("window_end_ms", "INTEGER"),
+    ),
+}
 
 
 def _now_ms() -> int:
@@ -52,6 +65,12 @@ class CrystalJournalStore:
         self._conn.execute("PRAGMA busy_timeout=5000;")
         self._init_schema(default_recipe, default_hyperparams or RidgeHyperparams())
 
+    @contextlib.contextmanager
+    def exclusive_lock(self) -> Iterator[None]:
+        """Hold the store-wide write lock across an external replay-and-commit sequence."""
+        with self._lock:
+            yield
+
     def journal_mode(self) -> str:
         with self._lock:
             row = self._conn.execute("PRAGMA journal_mode;").fetchone()
@@ -61,23 +80,37 @@ class CrystalJournalStore:
         with self._lock:
             self._conn.close()
 
+    def _migrate_schema(self) -> None:
+        for table, columns in _MIGRATION_COLUMNS.items():
+            existing = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table});").fetchall()}
+            for name, decl in columns:
+                if name not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl};")
+
     def _init_schema(self, default_recipe: str, hp: RidgeHyperparams) -> None:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 for stmt in _SCHEMA_SQL:
                     self._conn.execute(stmt)
+                self._migrate_schema()
                 now = _now_ms()
                 if self._conn.execute("SELECT 1 FROM recipe_rules WHERE is_active = 1 LIMIT 1;").fetchone() is None:
                     self._conn.execute(
                         "INSERT OR REPLACE INTO recipe_rules VALUES (?, ?, ?, ?, 1, ?);",
                         (default_recipe, hp.l2_lambda, hp.learning_rate, hp.max_grad_norm, now),
                     )
+                blank = _blank_state(default_recipe)
                 if self._conn.execute("SELECT 1 FROM checkpoint_state WHERE id = 1;").fetchone() is None:
-                    init_json = json.dumps(_blank_state(default_recipe).to_dict(), sort_keys=True)
+                    init_json = json.dumps(blank.to_dict(), sort_keys=True)
                     self._conn.execute(
                         "INSERT INTO checkpoint_state VALUES (1, 0, ?, ?, '', ?);",
                         (default_recipe, init_json, now),
+                    )
+                if self._conn.execute("SELECT 1 FROM generation_baselines WHERE recipe_version = ?;", (default_recipe,)).fetchone() is None:
+                    self._conn.execute(
+                        "INSERT INTO generation_baselines VALUES (?, ?, ?, ?);",
+                        (default_recipe, 0, json.dumps(blank.to_dict(), sort_keys=True), now),
                     )
                 self._conn.execute("COMMIT;")
             except Exception:
@@ -96,10 +129,44 @@ class CrystalJournalStore:
             assert r is not None
             return RecipeRuleRecord(str(r["recipe_version"]), RidgeHyperparams(float(r["l2_lambda"]), float(r["learning_rate"]), float(r["max_grad_norm"])), bool(r["is_active"]), int(r["created_at_ms"]))
 
-    def publish_rule(self, recipe_version: str, hyperparams: RidgeHyperparams, reset_weights: bool = False) -> tuple[RecipeRuleRecord, CheckpointRecord]:
+    def get_rule(self, recipe_version: str) -> RecipeRuleRecord:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM recipe_rules WHERE recipe_version = ?;", (recipe_version,)).fetchone()
+            if r is None:
+                raise KeyError(f"Unknown recipe_version: {recipe_version}")
+            return RecipeRuleRecord(str(r["recipe_version"]), RidgeHyperparams(float(r["l2_lambda"]), float(r["learning_rate"]), float(r["max_grad_norm"])), bool(r["is_active"]), int(r["created_at_ms"]))
+
+    def get_generation_baseline(self, recipe_version: str) -> GenerationBaselineRecord:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM generation_baselines WHERE recipe_version = ?;", (recipe_version,)).fetchone()
+            if r is None:
+                raise KeyError(f"No generation baseline recorded for recipe: {recipe_version}")
+            return GenerationBaselineRecord(
+                str(r["recipe_version"]), int(r["rollover_count"]),
+                PullModelState.from_dict(json.loads(r["baseline_state_json"])), int(r["created_at_ms"]),
+            )
+
+    def check_occ_version(self, expected_occ_version: int | None) -> int:
+        """Raise StaleOperationError when the caller's optimistic lock version is behind the checkpoint."""
+        actual = self.get_checkpoint().occ_version
+        if expected_occ_version is not None and int(expected_occ_version) != actual:
+            raise StaleOperationError(expected=expected_occ_version, actual=actual)
+        return actual
+
+    def publish_rule(
+        self,
+        recipe_version: str,
+        hyperparams: RidgeHyperparams,
+        reset_weights: bool = False,
+        expected_occ_version: int | None = None,
+    ) -> tuple[RecipeRuleRecord, CheckpointRecord]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
+                actual_occ = int(self._conn.execute("SELECT occ_version FROM checkpoint_state WHERE id = 1;").fetchone()["occ_version"])
+                if expected_occ_version is not None and int(expected_occ_version) != actual_occ:
+                    self._conn.execute("ROLLBACK;")
+                    raise StaleOperationError(expected=expected_occ_version, actual=actual_occ)
                 now = _now_ms()
                 self._conn.execute("UPDATE recipe_rules SET is_active = 0;")
                 self._conn.execute(
@@ -112,19 +179,27 @@ class CrystalJournalStore:
                 nxt = _blank_state(recipe_version, cur.rollover_count + 1) if reset_weights else PullModelState(
                     recipe_version, cur.pull_weights, cur.pull_bias, cur.convexity_weights, cur.convexity_bias, cur.step_count, cur.rollover_count + 1,
                 )
+                # The new generation starts from this exact state; later cross-generation retractions must not touch it.
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO generation_baselines VALUES (?, ?, ?, ?);",
+                    (recipe_version, nxt.rollover_count, json.dumps(nxt.to_dict(), sort_keys=True), now),
+                )
                 self._conn.execute(
                     "UPDATE checkpoint_state SET occ_version = ?, recipe_version = ?, state_json = ?, updated_at_ms = ? WHERE id = 1;",
-                    (int(row["occ_version"]) + 1, recipe_version, json.dumps(nxt.to_dict(), sort_keys=True), now),
+                    (actual_occ + 1, recipe_version, json.dumps(nxt.to_dict(), sort_keys=True), now),
                 )
                 self._conn.execute("COMMIT;")
             except Exception:
-                self._conn.execute("ROLLBACK;")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
                 raise
             return self.get_active_rule(), self.get_checkpoint()
 
     def commit_shard_update(
         self, commit_key: str, shard_id: str, expected_occ_version: int, updated_state: PullModelState,
         delta: PullModelDelta, reduction_digest: str, frame_count: int, response_payload: dict[str, Any],
+        frames_payload: tuple[dict[str, Any], ...] | None = None, chunk_size: int = 16,
+        window_start_ms: int | None = None, window_end_ms: int | None = None,
     ) -> CommitOutcome:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
@@ -146,7 +221,11 @@ class CrystalJournalStore:
                 stored = {**response_payload, "occ_version": next_occ, "commit_key": commit_key, "shard_id": shard_id}
                 self._conn.execute("UPDATE checkpoint_state SET occ_version = ?, recipe_version = ?, state_json = ?, last_digest = ?, updated_at_ms = ? WHERE id = 1;", (next_occ, updated_state.recipe_version, json.dumps(updated_state.to_dict(), sort_keys=True), reduction_digest, now))
                 self._conn.execute("INSERT INTO batch_commits VALUES (?, ?, ?, ?, ?, ?, ?, ?);", (commit_key, shard_id, updated_state.recipe_version, next_occ, reduction_digest, frame_count, json.dumps(stored, sort_keys=True), now))
-                self._conn.execute("INSERT INTO shard_contributions VALUES (?, ?, ?, ?, ?, 'committed', NULL, ?, NULL);", (shard_id, commit_key, updated_state.recipe_version, json.dumps(delta.to_dict(), sort_keys=True), frame_count, now))
+                frames_json = json.dumps(list(frames_payload or ()), sort_keys=True)
+                self._conn.execute(
+                    "INSERT INTO shard_contributions (shard_id, commit_key, recipe_version, delta_json, frame_count, status, retracted_reason, created_at_ms, retracted_at_ms, frames_json, chunk_size, window_start_ms, window_end_ms) VALUES (?, ?, ?, ?, ?, 'committed', NULL, ?, NULL, ?, ?, ?, ?);",
+                    (shard_id, commit_key, updated_state.recipe_version, json.dumps(delta.to_dict(), sort_keys=True), frame_count, now, frames_json, int(chunk_size), window_start_ms, window_end_ms),
+                )
                 self._conn.execute("COMMIT;")
                 return CommitOutcome(commit_key, shard_id, False, next_occ, reduction_digest, stored)
             except Exception:
@@ -154,7 +233,81 @@ class CrystalJournalStore:
                     self._conn.execute("ROLLBACK;")
                 raise
 
+    def get_commit(self, commit_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM batch_commits WHERE commit_key = ?;", (commit_key,)).fetchone()
+            if r is None:
+                return None
+            return {
+                "commit_key": str(r["commit_key"]), "shard_id": str(r["shard_id"]),
+                "recipe_version": str(r["recipe_version"]), "occ_version_after": int(r["occ_version_after"]),
+                "reduction_digest": str(r["reduction_digest"]), "frame_count": int(r["frame_count"]),
+                "created_at_ms": int(r["created_at_ms"]), "response_json": json.loads(r["response_json"]),
+            }
+
+    def get_shard(self, shard_id: str) -> ShardContributionRecord | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM shard_contributions WHERE shard_id = ?;", (shard_id,)).fetchone()
+            return None if r is None else self._row_to_shard(r)
+
+    def list_active_shards_for_recipe(self, recipe_version: str) -> list[ShardContributionRecord]:
+        """Committed (non-retracted) shards of one generation in deterministic commit order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sc.* FROM shard_contributions AS sc JOIN batch_commits AS bc ON bc.commit_key = sc.commit_key "
+                "WHERE sc.recipe_version = ? AND sc.status = 'committed' ORDER BY bc.occ_version_after ASC;",
+                (recipe_version,),
+            ).fetchall()
+            return [self._row_to_shard(r) for r in rows]
+
+    def _row_to_shard(self, r: sqlite3.Row) -> ShardContributionRecord:
+        raw_frames = json.loads(r["frames_json"]) if r["frames_json"] else []
+        return ShardContributionRecord(
+            str(r["shard_id"]), str(r["commit_key"]), str(r["recipe_version"]),
+            PullModelDelta.from_dict(json.loads(r["delta_json"])), int(r["frame_count"]), str(r["status"]),
+            r["retracted_reason"], int(r["created_at_ms"]),
+            int(r["retracted_at_ms"]) if r["retracted_at_ms"] is not None else None,
+            tuple(raw_frames), int(r["chunk_size"]) if r["chunk_size"] is not None else 16,
+            r["window_start_ms"], r["window_end_ms"],
+        )
+
+    def mark_shard_retracted(self, shard_id: str, reason: str) -> None:
+        """Flip one shard to retracted without touching the checkpoint; caller holds exclusive_lock().
+
+        The checkpoint version is advanced exactly once per logical operation, either by
+        replace_checkpoint_state (replay retraction) or by the caller's own update (cross-generation).
+        """
+        now = _now_ms()
+        self._conn.execute(
+            "UPDATE shard_contributions SET status = 'retracted', retracted_reason = ?, retracted_at_ms = ? WHERE shard_id = ?;",
+            (reason, now, shard_id),
+        )
+
+    def advance_checkpoint_version(self) -> int:
+        """Advance the checkpoint version without changing model state (e.g. cross-generation audit); caller holds exclusive_lock()."""
+        now = _now_ms()
+        next_occ = int(self._conn.execute("SELECT occ_version FROM checkpoint_state WHERE id = 1;").fetchone()["occ_version"]) + 1
+        self._conn.execute("UPDATE checkpoint_state SET occ_version = ?, updated_at_ms = ? WHERE id = 1;", (next_occ, now))
+        return next_occ
+
+    def replace_checkpoint_state(self, state: PullModelState, last_digest: str | None = None) -> int:
+        """Atomically install a replayed state and advance the checkpoint version; caller holds exclusive_lock()."""
+        now = _now_ms()
+        next_occ = int(self._conn.execute("SELECT occ_version FROM checkpoint_state WHERE id = 1;").fetchone()["occ_version"]) + 1
+        if last_digest is None:
+            self._conn.execute(
+                "UPDATE checkpoint_state SET occ_version = ?, recipe_version = ?, state_json = ?, updated_at_ms = ? WHERE id = 1;",
+                (next_occ, state.recipe_version, json.dumps(state.to_dict(), sort_keys=True), now),
+            )
+        else:
+            self._conn.execute(
+                "UPDATE checkpoint_state SET occ_version = ?, recipe_version = ?, state_json = ?, last_digest = ?, updated_at_ms = ? WHERE id = 1;",
+                (next_occ, state.recipe_version, json.dumps(state.to_dict(), sort_keys=True), last_digest, now),
+            )
+        return next_occ
+
     def retract_shard(self, shard_id: str, reason: str = "late_furnace_retraction") -> RetractOutcome:
+        """Legacy additive-delta retraction used when replay frames are unavailable."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -191,14 +344,7 @@ class CrystalJournalStore:
     def list_shards(self, limit: int = 50) -> list[ShardContributionRecord]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM shard_contributions ORDER BY created_at_ms DESC LIMIT ?;", (limit,)).fetchall()
-            return [
-                ShardContributionRecord(
-                    str(r["shard_id"]), str(r["commit_key"]), str(r["recipe_version"]),
-                    PullModelDelta.from_dict(json.loads(r["delta_json"])), int(r["frame_count"]), str(r["status"]),
-                    r["retracted_reason"], int(r["created_at_ms"]), int(r["retracted_at_ms"]) if r["retracted_at_ms"] is not None else None,
-                )
-                for r in rows
-            ]
+            return [self._row_to_shard(r) for r in rows]
 
     def inspect_journal(self, limit: int = 50) -> dict[str, Any]:
         with self._lock:

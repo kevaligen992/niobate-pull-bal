@@ -13,6 +13,7 @@ from niobate_pull_bal.crystal_journal.contracts import (
     DuplicateShardError,
     OptimisticLockConflictError,
     ShardNotFoundError,
+    StaleOperationError,
 )
 from niobate_pull_bal.melt_zscore.contracts import ScalerVersionMismatchError
 from niobate_pull_bal.pipeline import NiobatePullPipeline
@@ -152,8 +153,19 @@ class NiobateRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing_fields", "fields": ["shard_id"]})
             return
         reason = str(body.get("reason", "late_furnace_retraction"))
+        expected = body.get("expected_occ_version")
         try:
-            result = self.server.pipeline.retract_shard(shard_id=str(shard_id), reason=reason)
+            result = self.server.pipeline.retract_shard(
+                shard_id=str(shard_id),
+                reason=reason,
+                expected_occ_version=None if expected is None else int(expected),
+            )
+        except StaleOperationError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"error": "occ_conflict", "expected": exc.expected, "actual": exc.actual, "detail": str(exc)},
+            )
+            return
         except ShardNotFoundError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "shard_not_found", "detail": str(exc)})
             return
@@ -164,6 +176,7 @@ class NiobateRequestHandler(BaseHTTPRequestHandler):
         if not recipe_version:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing_fields", "fields": ["recipe_version"]})
             return
+        expected = body.get("expected_occ_version")
         try:
             result = self.server.pipeline.publish_rule(
                 recipe_version=str(recipe_version),
@@ -171,7 +184,14 @@ class NiobateRequestHandler(BaseHTTPRequestHandler):
                 learning_rate=float(body.get("learning_rate", 0.12)),
                 max_grad_norm=float(body.get("max_grad_norm", 4.5)),
                 reset_weights=bool(body.get("reset_weights", False)),
+                expected_occ_version=None if expected is None else int(expected),
             )
+        except StaleOperationError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"error": "occ_conflict", "expected": exc.expected, "actual": exc.actual, "detail": str(exc)},
+            )
+            return
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_hyperparams", "detail": str(exc)})
             return

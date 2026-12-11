@@ -60,8 +60,11 @@
 
 - **SQLite WAL 模式**：文件数据库自动开启 `PRAGMA journal_mode=WAL` 与 `PRAGMA busy_timeout=5000`。
 - **幂等提交**：相同 `commit_key` 重复提交时直接返回首次记录（`replayed = True`），不重复叠加权重或推进 `occ_version`。
-- **乐观锁**：提交请求必须携带 `expected_occ_version`，若与当前检查点版本不一致则拒绝写入并返回冲突错误（HTTP `409`）。
-- **分片撤回**：`retract_shard(shard_id)` 查出该分片已提交的权重增量并执行反向抵消，标记分片为 `retracted` 且递增检查点版本号；重复撤回同一分片保持幂等。
+- **乐观锁**：提交请求必须携带 `expected_occ_version`，若与当前检查点版本不一致则拒绝写入并返回冲突错误（HTTP `409`）。撤回（`retract-shard`）与换版（`publish-rule`）同样接受可选 `expected_occ_version`；携带过期版本时返回 `409 occ_conflict`，不修改日志、检查点或权重。
+- **分片撤回（同代次，精确重放）**：每个已提交分片持久化其裁剪后的原始帧、`chunk_size` 与时间窗参数。撤回同代次分片时，从该工艺代次的换版基线状态出发，按提交顺序确定性重放其余所有未撤回分片，使撤回后的双项权重与“从未接收该分片”的干净历史**逐位一致**（偏差为 `0.0`）。整个重放-提交过程在存储独占锁内完成，并发写入无法观察到待修中间态；重复撤回同一分片保持幂等且不再推进版本号。
+- **分片撤回（跨代次，审计隔离）**：若分片所属 `recipe_version` 与当前活跃代次不同（即撤回发生在工艺清零换代之后），仅将该分片标记为 `retracted` 并推进检查点版本用于审计，**不触碰当代次权重**；新代次权重与该旧炉次是否撤回完全无关。
+- **代次基线**：`generation_baselines` 表在每个工艺代次激活时记录其精确起始 `PullModelState`，作为同代次撤回重放的锚点；代次基线在数据库重启后仍然有效。
+- **遗留兼容**：对未携带回放帧的历史分片（例如直接经存储层写入的合成增量），撤回回退到定点增量反向抵消路径，保证旧库平滑迁移。
 
 ## 5. HTTP API 契约
 
@@ -71,8 +74,8 @@
 | `GET /routes` | 无 | `200`: `routes` 列表 |
 | `POST /niobate/ingest-align` | `commit_key`, `shard_id`, `expected_occ_version`, `recipe_version`, `frames[]`, 可选 `window_start_ms`, `window_end_ms`, `chunk_size` | `200`: `commit_key`, `replayed`, `occ_version`, `reduction_digest`, `weights`, `reconciliation`; 版本冲突 `409`, 工艺代次不匹配 `422` |
 | `GET /niobate/journal` | 无 | `200`: `checkpoint`, `active_rule`, `commits`, `shards` |
-| `POST /niobate/retract-shard` | `shard_id`, `reason` | `200`: `shard_id`, `retracted`, `occ_version`, `weights`; 未找到 `404` |
-| `POST /niobate/publish-rule` | `recipe_version`, `l2_lambda`, `learning_rate`, `max_grad_norm` | `200`: `recipe_version`, `occ_version`, `accumulator_reset` |
+| `POST /niobate/retract-shard` | `shard_id`, `reason`, 可选 `expected_occ_version` | `200`: `shard_id`, `retracted`, `already_retracted`, `occ_version`, `weights`, `cross_generation`, `replayed`; 未找到 `404`, 版本冲突 `409` |
+| `POST /niobate/publish-rule` | `recipe_version`, `l2_lambda`, `learning_rate`, `max_grad_norm`, 可选 `reset_weights`, `expected_occ_version` | `200`: `recipe_version`, `occ_version`, `accumulator_reset`; 版本冲突 `409` |
 
 ## 6. CLI 命令契约
 

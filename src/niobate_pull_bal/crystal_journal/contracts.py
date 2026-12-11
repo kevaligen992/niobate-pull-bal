@@ -25,6 +25,33 @@ class DuplicateShardError(ValueError):
     """Raised when a distinct commit_key attempts to overwrite an existing shard_id."""
 
 
+class StaleOperationError(RuntimeError):
+    """Raised when a retract or rollover request carries a stale optimistic lock version."""
+
+    def __init__(self, expected: int | None, actual: int) -> None:
+        super().__init__(f"Stale operation request: expected occ_version={expected}, actual={actual}")
+        self.expected = expected
+        self.actual = actual
+
+
+@dataclass(frozen=True)
+class GenerationBaselineRecord:
+    """Model state captured when a recipe generation became active (rollover anchor)."""
+
+    recipe_version: str
+    rollover_count: int
+    baseline_state: PullModelState
+    created_at_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "recipe_version": self.recipe_version,
+            "rollover_count": self.rollover_count,
+            "baseline_state": self.baseline_state.to_dict(),
+            "created_at_ms": self.created_at_ms,
+        }
+
+
 @dataclass(frozen=True)
 class RecipeRuleRecord:
     recipe_version: str
@@ -59,12 +86,17 @@ class ShardContributionRecord:
     retracted_reason: str | None
     created_at_ms: int
     retracted_at_ms: int | None
+    frames_payload: tuple[dict[str, Any], ...] = ()
+    chunk_size: int = 16
+    window_start_ms: int | None = None
+    window_end_ms: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "shard_id": self.shard_id, "commit_key": self.commit_key, "recipe_version": self.recipe_version,
             "delta": self.delta.to_dict(), "frame_count": self.frame_count, "status": self.status,
             "retracted_reason": self.retracted_reason, "created_at_ms": self.created_at_ms, "retracted_at_ms": self.retracted_at_ms,
+            "replay_available": bool(self.frames_payload),
         }
 
 
@@ -86,3 +118,5 @@ class RetractOutcome:
     occ_version: int
     rolled_back_state: PullModelState
     reason: str
+    cross_generation: bool = False
+    replayed: bool = False
